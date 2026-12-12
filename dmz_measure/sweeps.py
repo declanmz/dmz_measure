@@ -289,11 +289,12 @@ def refilter(run_id: int, dwell: Optional[float] = None, settle: Optional[float]
                            "settings": dict(st, settle=settle, dwell=dwell, window=window)}
     if md["type"] == "2D":
         xs, ys = np.array(md["fast_setpoints"]), np.array(md["slow_setpoints"])
+        nx, ny = xs.shape[-1], ys.shape[-1]               # (multi: one row per parameter, as pload2d)
         out.update(xs=xs, ys=ys)
         for c in md.get("columns", []):                  # points not measured (yet) are NaN
-            v = np.asarray(table.get(c, np.empty(0)), dtype=float)[: len(xs) * len(ys)]
-            v = np.pad(v, (0, len(xs) * len(ys) - len(v)), constant_values=np.nan)
-            out[c] = v.reshape(len(ys), len(xs))
+            v = np.asarray(table.get(c, np.empty(0)), dtype=float)[: nx * ny]
+            v = np.pad(v, (0, nx * ny - len(v)), constant_values=np.nan)
+            out[c] = v.reshape(ny, nx)
     else:
         out["xs"] = np.array(md["setpoints"])
         out.update(table)

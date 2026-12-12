@@ -8,7 +8,11 @@ followed parameters, the interrupt button stops at the next point and the call r
 normally so the rest of the cell - e.g. ramping the gates down - still runs):
 
     s.stream_sweep(Kbg2.volt, Vbg, dwell=0.3)                 # like s.sweep
+    s.stream_multisweep([Kbg2.volt, Ktg2.volt], [Vbg, Vtg], dwell=0.3)        # like s.multisweep
     s.stream_megasweep(Kbg2.volt, Vbg, Ktg2.volt, Vtg, slow_delay=3, dwell=0.3)
+    s.stream_multimegasweep([field], [B], [Kbg2.volt, Ktg2.volt], [Vbg, Vtg],
+                            slow_delay=5, dwell=0.3)                      # like s.multimegasweep
+    (the multi versions move their gates together, straight from point to point)
     s.noise_survey(duration=600, f_ref=25)                    # excitation OFF
     s.check_frequencies([13.2943, 17.5623], duration=60)      # excitation ON
 
@@ -20,11 +24,12 @@ Followed SR860 X / Y / R / P values come from the lock-in's data stream; every o
 parameter (gate leakage etc.) is read as usual. Lock-in settings that are changed (reference
 frequency, time constant, slope, sync / advanced filter) are printed before and put back
 afterwards, also after the interrupt button or an error. No gate is moved, except the swept
-parameter of stream_sweep / stream_megasweep (as in s.sweep). The excitation amplitude is
+parameters of the stream_* sweeps (as in s.sweep / s.multisweep). The excitation amplitude is
 never changed.
 """
 from __future__ import annotations
 
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -40,6 +45,21 @@ from .measureme.sweep import SweepResult, _interruptible, _sec_to_str
 from .plotting import hz
 from .sweeps import (COMPONENTS, LiveStreams, LockinSetup, component, segment_record,
                      segments_to_npz)
+
+
+def _last_value(prm) -> Optional[float]:
+    """The value a qcodes parameter ramps from (its cache: the last value set or read), or None."""
+    for get in (lambda: prm.cache.get(), lambda: prm.get_latest()):
+        try:
+            v = get()
+        except Exception:
+            continue
+        if v is not None:
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+    return None
 
 
 class _Streaming:
@@ -348,20 +368,64 @@ class _Streaming:
             self.logger.warning(f"could not save the stream of line {i} ({e}); "
                                 "its points are saved, but it can't be re-averaged")
 
-    def _stream_line(self, w, p, live_args, plan, prefix, param, setpoints, settle, dwell, window,
+    @staticmethod
+    def _setpoint_rows(params, lists, axis: str) -> List[List[Any]]:
+        """One row per point, [value of each parameter], from one setpoint list per parameter.
+        Raises before anything is measured if the lists don't match the parameters."""
+        params = list(params)
+        if not params:
+            raise ValueError(f"no {axis} parameter given")
+        if len(lists) != len(params):
+            raise ValueError(f"{len(params)} {axis} parameter(s) but {len(lists)} setpoint list(s): "
+                             "give one list per parameter, e.g. [Vbg, Vtg]")
+        lists = [list(l) for l in lists]
+        if any(len(l) != len(lists[0]) for l in lists):
+            raise ValueError(f"not all {axis} setpoint lists have the same length: "
+                             f"{[len(l) for l in lists]}")
+        if not lists[0]:
+            raise ValueError(f"no {axis} setpoints")
+        return [list(r) for r in zip(*lists)]
+
+    @staticmethod
+    def _set_all(params, row) -> None:
+        """Set each parameter to its value in `row`.
+
+        Several parameters move together: if any of them ramps (qcodes `step`) and has further
+        to go than one step, the move is cut into the same number of chunks for all of them
+        (each chunk <= that parameter's step) and the chunks are set in turn. Two gates thus go
+        along the straight line between the two points - along D = const, D stays put - instead
+        of one ramping all the way before the other starts (measureme's multisweep). Each
+        parameter still ramps with its own step / inter_delay. One parameter: just set."""
+        if len(params) > 1:
+            starts = [_last_value(prm) for prm in params]
+            if all(s is not None for s in starts):
+                k = 1
+                for prm, s, v in zip(params, starts, row):
+                    step = getattr(prm, "step", None)
+                    if step:
+                        k = max(k, int(math.ceil(abs(float(v) - s) / float(step) - 1e-9)))
+                for j in range(1, k):
+                    for prm, s, v in zip(params, starts, row):
+                        prm(s + (float(v) - s) * j / k)
+        for prm, v in zip(params, row):
+            prm(v)
+
+    def _stream_line(self, w, p, live_args, plan, prefix, params, rows, settle, dwell, window,
                      row0: int, f_ref: float, desc_kw: Dict[str, Any]):
-        """One line: start streams, step `param` through `setpoints`, average, stop.
+        """One line: start streams, step `params` through `rows` (each row: one value per
+        parameter, set together by _set_all), average, stop. The settle time counts from the
+        moment the last set of the row returns.
 
         Returns (segment record, number of points written, interrupted?)."""
         live = LiveStreams(*live_args)
         live.start()
-        t0s, t1s, rows = [], [], []
+        t0s, t1s, rows_done = [], [], []
         interrupted = False
         pool = ThreadPoolExecutor(max_workers=max(1, len(plan)))
         try:
-            for k, sp in enumerate(tqdm(setpoints, **desc_kw)):
+            for k, sp in enumerate(tqdm(rows, **desc_kw)):
                 a = time.time()
-                param(sp)
+                self._set_all(params, sp)
                 b = time.time()
                 wait = b + settle - time.time()
                 if wait > 0:
@@ -375,12 +439,12 @@ class _Streaming:
                 for f in futures:
                     reads.update(f.result())
                 vals = live.average(b + settle, b + settle + dwell, window)
-                data = [time.time()] + prefix + [sp] + self._stream_values(plan, vals, reads)
+                data = [time.time()] + prefix + list(sp) + self._stream_values(plan, vals, reads)
                 w.add_point(data)
                 p.add_point(data)
                 t0s.append(a)
                 t1s.append(b)
-                rows.append(row0 + k)
+                rows_done.append(row0 + k)
                 if self.interrupt_requested:
                     interrupted = True
                     break
@@ -388,7 +452,7 @@ class _Streaming:
         finally:
             pool.shutdown(wait=True)
             raw = live.stop()
-        return segment_record(t0s, t1s, rows, raw, f_ref), len(rows), interrupted
+        return segment_record(t0s, t1s, rows_done, raw, f_ref), len(rows_done), interrupted
 
     @_interruptible
     def stream_sweep(self, param, setpoints, dwell: float = 0.3, settle: Optional[float] = None,
@@ -407,12 +471,44 @@ class _Streaming:
         The lock-in settings are restored afterwards; the excitation is never changed. The
         stream is saved with the run, so dm.refilter(run_id, ...) can redo the averaging.
         """
+        rows = self._setpoint_rows([param], [setpoints], "swept")
+        return self._stream_1d("stream_sweep", [param], rows, param.full_name, list(setpoints),
+                               dwell, settle, window, tau, slope, advanced, sync, rate)
+
+    @_interruptible
+    def stream_multisweep(self, params, setpointslist, dwell: float = 0.3,
+                          settle: Optional[float] = None, window: str = "hann", *,
+                          tau: Optional[float] = None, slope: int = 24,
+                          advanced: Optional[bool] = None, sync: bool = True,
+                          rate: Optional[float] = None) -> SweepResult:
+        """Like ``multisweep(params, setpointslist, delay)``, streamed as in stream_sweep.
+
+        params        : the swept parameters, e.g. [Kbg2.volt, Ktg2.volt]
+        setpointslist : one setpoint list per parameter, all the same length, e.g. [Vbg, Vtg]
+                        for a line along D = 0
+        At each point the parameters are set together - a move longer than a parameter's qcodes
+        step is cut into chunks set in turn, so two gates go straight from point to point (D
+        stays put along D = const) instead of one after the other as in measureme's multisweep
+        - then the stream is averaged for `dwell` s starting `settle` s after the last set
+        returns. dwell / settle / window / tau / slope / advanced / sync / rate as
+        in stream_sweep. Columns and metadata ('param', 'setpoints': lists) as measureme's
+        multisweep; the stream is saved with the run (dm.refilter). The excitation is never
+        changed.
+        """
+        rows = self._setpoint_rows(params, setpointslist, "swept")
+        return self._stream_1d("stream_multisweep", list(params), rows,
+                               [q.full_name for q in params], [list(s) for s in setpointslist],
+                               dwell, settle, window, tau, slope, advanced, sync, rate)
+
+    def _stream_1d(self, function: str, params, rows, md_param, md_setpoints, dwell, settle,
+                   window, tau, slope, advanced, sync, rate) -> SweepResult:
+        """stream_sweep / stream_multisweep: one line, one stream.npz."""
         self._check_interrupted()
         ios, plan = self._stream_plan()
         with _db.Writer(self._basedir) as w, self._plotter as p:
-            self.logger.info(f"Starting stream_sweep with ID {w.id}")
-            self._begin(w, "stream_sweep", ["time", param.full_name], param=param.full_name,
-                        setpoints=list(setpoints))
+            self.logger.info(f"Starting {function} with ID {w.id}")
+            self._begin(w, function, ["time"] + [q.full_name for q in params], param=md_param,
+                        setpoints=md_setpoints)
             p.set_cols(w.metadata["columns"])
             with LockinSetup(ios, tau, slope, advanced, sync, rate) as setup:
                 settle_s = setup.settle if settle is None else settle
@@ -420,11 +516,11 @@ class _Streaming:
                 w.metadata["delay"] = settle_s + dwell
                 w.update_metadata()
                 self.logger.info(f"tau {setup.tau:g} s, settle {settle_s * 1e3:.0f} ms, dwell {dwell:g} s "
-                                 f"{window}; minimum duration {_sec_to_str(len(setpoints) * (settle_s + dwell))}")
-                param(setpoints[0])
+                                 f"{window}; minimum duration {_sec_to_str(len(rows) * (settle_s + dwell))}")
+                self._set_all(params, rows[0])
                 wait_for_lock(ios.values(), minimum=max(1.0, 3 * settle_s))
                 seg, _, interrupted = self._stream_line(
-                    w, p, (ios, setup.rate), plan, [], param, setpoints, settle_s, dwell, window,
+                    w, p, (ios, setup.rate), plan, [], params, rows, settle_s, dwell, window,
                     0, setup.f, {})
             w.add_blob("stream.npz", segments_to_npz([seg]))
             self._end(w, p, interrupted)
@@ -444,14 +540,59 @@ class _Streaming:
         (stream_00000.npz, stream_00001.npz, ...): nothing piles up in memory, and a map that
         is still running can be re-averaged (dm.refilter, dm.load_updown) from another computer.
         """
+        slow_rows = self._setpoint_rows([slow_param], [slow_v], "slow")
+        fast_rows = self._setpoint_rows([fast_param], [fast_v], "fast")
+        md = dict(slow_param=slow_param.full_name, fast_param=fast_param.full_name,
+                  slow_setpoints=list(slow_v), fast_setpoints=list(fast_v))
+        return self._stream_2d("stream_megasweep", [slow_param], slow_rows, [fast_param], fast_rows,
+                               md, slow_delay, dwell, settle, window, init_delay, tau, slope,
+                               advanced, sync, rate)
+
+    @_interruptible
+    def stream_multimegasweep(self, slow_params, slow_v_list, fast_params, fast_v_list,
+                              slow_delay: float = 0.0, dwell: float = 0.3,
+                              settle: Optional[float] = None, window: str = "hann",
+                              init_delay: bool = True, *, tau: Optional[float] = None,
+                              slope: int = 24, advanced: Optional[bool] = None, sync: bool = True,
+                              rate: Optional[float] = None) -> SweepResult:
+        """Like ``multimegasweep(slow_params, slow_v_list, fast_params, fast_v_list, slow_delay,
+        fast_delay)``, with each fast line streamed as in stream_megasweep.
+
+            s.stream_multimegasweep([field], [B], [Kbg2.volt, Ktg2.volt], [Vbg, Vtg],
+                                    slow_delay=5, dwell=0.3)        # fan along D = 0
+
+        slow_params / fast_params : lists of parameters; slow_v_list / fast_v_list: one setpoint
+        list per parameter (all the same length on each axis). Each axis's parameters are set
+        together as in stream_multisweep (gates straight from point to point, also on the jump
+        back to the start of a line), and the settle time counts from the last fast set. A
+        slow parameter whose set returns before it arrives (a magnet supply that ramps on its
+        own) needs a slow_delay that covers the ramp, or a wrapper that waits. Columns and
+        metadata ('slow_param', 'fast_param', 'slow_setpoints', 'fast_setpoints': lists) as
+        measureme's multimegasweep, so dm.pload2d reads it ('xs' / 'ys' with one row per
+        parameter). Each line's stream is written as the line ends (dm.refilter,
+        dm.load_updown). The excitation is never changed.
+        """
+        slow_rows = self._setpoint_rows(slow_params, slow_v_list, "slow")
+        fast_rows = self._setpoint_rows(fast_params, fast_v_list, "fast")
+        md = dict(slow_param=[q.full_name for q in slow_params],
+                  fast_param=[q.full_name for q in fast_params],
+                  slow_setpoints=[list(s) for s in slow_v_list],
+                  fast_setpoints=[list(s) for s in fast_v_list])
+        return self._stream_2d("stream_multimegasweep", list(slow_params), slow_rows,
+                               list(fast_params), fast_rows, md, slow_delay, dwell, settle, window,
+                               init_delay, tau, slope, advanced, sync, rate)
+
+    def _stream_2d(self, function: str, slow_params, slow_rows, fast_params, fast_rows,
+                   md: Dict[str, Any], slow_delay, dwell, settle, window, init_delay, tau, slope,
+                   advanced, sync, rate) -> SweepResult:
+        """stream_megasweep / stream_multimegasweep: one stream file per line."""
         self._check_interrupted()
         ios, plan = self._stream_plan()
         with _db.Writer(self._basedir) as w, self._plotter as p:
-            self.logger.info(f"Starting stream_megasweep with ID {w.id}")
-            self._begin(w, "stream_megasweep", ["time", slow_param.full_name, fast_param.full_name],
-                        slow_delay=slow_delay, slow_param=slow_param.full_name,
-                        fast_param=fast_param.full_name, slow_setpoints=list(slow_v),
-                        fast_setpoints=list(fast_v))
+            self.logger.info(f"Starting {function} with ID {w.id}")
+            self._begin(w, function,
+                        ["time"] + [q.full_name for q in slow_params] + [q.full_name for q in fast_params],
+                        slow_delay=slow_delay, **md)
             w.metadata["type"] = "2D"
             p.set_cols(w.metadata["columns"])
             interrupted = False
@@ -461,9 +602,9 @@ class _Streaming:
                 w.metadata["fast_delay"] = settle_s + dwell
                 w.update_metadata()
                 n_done = 0
-                for i, ov in enumerate(tqdm(slow_v, position=0)):
-                    slow_param(ov)
-                    fast_param(fast_v[0])
+                for i, ov in enumerate(tqdm(slow_rows, position=0)):
+                    self._set_all(slow_params, ov)
+                    self._set_all(fast_params, fast_rows[0])
                     if init_delay or i > 0:
                         self._interruptable_sleep(slow_delay)
                     if i == 0:
@@ -472,8 +613,8 @@ class _Streaming:
                         interrupted = True
                         break
                     seg, n, interrupted = self._stream_line(
-                        w, p, (ios, setup.rate), plan, [ov], fast_param, fast_v, settle_s, dwell,
-                        window, n_done, setup.f, dict(position=1, leave=False))
+                        w, p, (ios, setup.rate), plan, list(ov), fast_params, fast_rows, settle_s,
+                        dwell, window, n_done, setup.f, dict(position=1, leave=False))
                     self._save_line_stream(w, i, seg)
                     n_done += n
                     if interrupted:
@@ -484,7 +625,8 @@ class _Streaming:
 
 
 class Station(_Streaming, _mm.Station):
-    """measureme's Station + stream_sweep, stream_megasweep, noise_survey, check_frequencies."""
+    """measureme's Station + stream_sweep, stream_multisweep, stream_megasweep,
+    stream_multimegasweep, noise_survey, check_frequencies."""
 
 
 class AsyncStation(_Streaming, _mm.AsyncStation):

@@ -1,6 +1,7 @@
 """Gate maps: split an up/down map into its up and down maps, and bin maps. Analysis only.
 
-An up/down map is one ``s.megasweep`` or ``s.stream_megasweep`` whose fast setpoints are a grid
+An up/down map is one ``s.megasweep`` or ``s.stream_megasweep`` (or their multi versions, with
+every fast list doubled the same way) whose fast setpoints are a grid
 followed by the same grid reversed, e.g. ``np.r_[Vtg, Vtg[::-1]]``: every slow line sweeps up
 and then straight back down, so there is no ramp back to the start of each line. It is one
 run ID; the data file is measureme's, so ``dm.pload2d`` still reads it (with 2 x len(Vtg) fast
@@ -29,11 +30,12 @@ def _as_map(run: Run) -> Dict[str, Any]:
     md = run.metadata
     xs = np.asarray(md["fast_setpoints"], dtype=float)
     ys = np.asarray(md["slow_setpoints"], dtype=float)
-    n = len(xs) * len(ys)
+    nx, ny = xs.shape[-1], ys.shape[-1]          # (multi: one row per parameter, as pload2d)
+    n = nx * ny
     out: Dict[str, Any] = {"measurement_config": md.get("measurement_config"), "xs": xs, "ys": ys}
     for c in md.get("columns", []):
         v = np.asarray(run.table.get(c, np.empty(0)), dtype=float)[:n]
-        out[c] = np.pad(v, (0, n - len(v)), constant_values=np.nan).reshape(len(ys), len(xs))
+        out[c] = np.pad(v, (0, n - len(v)), constant_values=np.nan).reshape(ny, nx)
     return out
 
 
@@ -46,7 +48,9 @@ def load_updown(run_id: int, basedir: Optional[str] = None, dwell: Optional[floa
     order, 'ys' = the slow setpoints, and every column as an array [slow, fast]. The down map
     is reordered to the same ascending grid, so up[c][i, j] and down[c][i, j] are the same
     gate point, and up - down is the hysteresis. 'direction' says which is which. Points not
-    measured (an interrupted map) are NaN.
+    measured (an interrupted map) are NaN. With several fast parameters (multimegasweep,
+    stream_multimegasweep, e.g. [Vbg, Vtg] along D = 0) 'xs' has one row per parameter and
+    "up" / "ascending" refer to the first fast parameter.
 
     dwell / settle / window (streamed maps only): re-average the saved stream instead of
     using the values as measured (as dm.refilter). Nothing is re-measured.
@@ -64,25 +68,31 @@ def load_updown(run_id: int, basedir: Optional[str] = None, dwell: Optional[floa
     else:
         d = refilter(run_id, dwell=dwell, settle=settle, window=window, basedir=basedir)
     xs = np.asarray(d["xs"], dtype=float)
-    n = len(xs) // 2
-    if len(xs) % 2 or n < 2 or not np.allclose(xs[:n], xs[n:][::-1]):
+    multi = xs.ndim == 2                         # several fast parameters: one row each
+    x2 = np.atleast_2d(xs)
+    n = x2.shape[1] // 2
+    if x2.shape[1] % 2 or n < 2 or not np.allclose(x2[:, :n], x2[:, n:][:, ::-1]):
         raise ValueError(f"run {run_id} is not an up/down map: its fast setpoints are not a grid "
                          "followed by the same grid reversed")
-    grid = xs[:n]
-    if not (np.all(np.diff(grid) > 0) or np.all(np.diff(grid) < 0)):
-        raise ValueError(f"run {run_id}: the fast grid is not monotonic")
-    first_up = grid[-1] > grid[0]
+    lead = x2[0, :n]                             # the (first) fast parameter sets the direction
+    if not (np.all(np.diff(lead) > 0) or np.all(np.diff(lead) < 0)):
+        raise ValueError(f"run {run_id}: the fast grid is not monotonic"
+                         + (" in the first fast parameter" if multi else ""))
+    first_up = lead[-1] > lead[0]
     order = slice(None) if first_up else slice(None, None, -1)   # -> ascending grid
+    grid = x2[:, :n][:, order] if multi else lead[order]
 
     def half(second: bool) -> Dict[str, Any]:
         out: Dict[str, Any] = {}
         for k, v in d.items():
+            if k in ("xs", "ys"):
+                continue
             if isinstance(v, np.ndarray) and v.ndim == 2 and v.shape[1] == 2 * n:
                 part = v[:, n:][:, ::-1] if second else v[:, :n]   # second half back in grid order
                 out[k] = part[:, order]
-            elif k not in ("xs",):
+            else:
                 out[k] = v
-        out["xs"] = grid[order]
+        out["xs"] = grid
         out["ys"] = np.asarray(d["ys"], dtype=float)
         out["run_id"] = run_id
         out["finished"] = "end_time" in md

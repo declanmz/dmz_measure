@@ -10,9 +10,12 @@ live-plot window, and the interrupt handler is put back even when a measurement 
 measureme's README is kept as [README_measureme.md](README_measureme.md).
 
 On top of measureme, dmz_measure adds SR860 data streaming:
-* **Streamed sweeps.** `s.stream_sweep` and `s.stream_megasweep` work like `s.sweep` and
-  `s.megasweep`, but each point is averaged from the lock-in's data stream. Points don't
-  blur into each other, and the saved stream can be re-averaged later.
+* **Streamed sweeps.** `s.stream_sweep`, `s.stream_multisweep`, `s.stream_megasweep` and
+  `s.stream_multimegasweep` work like `s.sweep`, `s.multisweep`, `s.megasweep` and
+  `s.multimegasweep`, but each point is averaged from the lock-in's data stream. Points don't
+  blur into each other, and the saved stream can be re-averaged later. The multi versions move
+  their gates together, in alternating chunks no larger than each gate's ramp step, so a line
+  along constant D keeps D constant between points too.
 * **Up/down gate maps.** A megasweep whose fast axis goes up and straight back down on every
   line (`np.r_[V, V[::-1]]`) measures both sweep directions in one run, with no ramp back
   between lines. `dm.load_updown` splits it into the up and the down map on the same grid, and

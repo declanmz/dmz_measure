@@ -14,6 +14,8 @@ point and the call returns, so the cell can ramp the gates down):
     s.fp(SR860_B.X, gain=100); s.fp(SR860_B.Y, gain=100); s.fp(Kbg2.curr)
     s.sweep(Kbg2.volt, Vbg, delay=0.6)               # measureme's sweep
     s.stream_sweep(Kbg2.volt, Vbg, dwell=0.3)        # streamed, same columns and files
+    s.stream_multimegasweep([field], [B], [Kbg2.volt, Ktg2.volt], [Vbg, Vtg],
+                            slow_delay=5, dwell=0.3)     # also stream_multisweep, stream_megasweep
     s.noise_survey(duration=600, f_ref=25)           # excitation off
     s.check_frequencies([13.2943, 17.5623])          # excitation on
 
@@ -43,4 +45,4 @@ from .station import AsyncStation, Station
 from .survey import Ranking, Survey, best_frequencies, expected_noise, load_survey
 from .sweeps import compare, point_noise, refilter
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
